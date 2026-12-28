@@ -2,75 +2,64 @@ name: Build VoiceInk Local Cask
 
 on:
   schedule:
-    - cron: "23 19 * * *"
+    - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
-      tag:
-        description: "上游指定 tag（留空则自动取最新版）"
-        required: false
-        default: ""
       force:
-        description: "即使版本未变也强制重编"
+        description: 'Force rebuild even if version matches'
         type: boolean
-        required: false
         default: false
+
+permissions:
+  contents: write
 
 concurrency:
   group: build-voiceink-local
   cancel-in-progress: false
 
-permissions:
-  contents: write
-
 jobs:
   check:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.check.outputs.tag }}
-      version: ${{ steps.check.outputs.version }}
-      skip: ${{ steps.check.outputs.skip }}
+      should_build: ${{ steps.ver.outputs.should_build }}
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout tap repo
         uses: actions/checkout@v6
         env:
           GIT_DEFAULT_HASH: sha256
 
-      - name: Check upstream release
-        id: check
+      - name: Check upstream VoiceInk release
+        id: ver
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.tag }}
-          FORCE: ${{ inputs.force }}
         run: |
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG=$(gh api repos/Beingpax/VoiceInk/releases/latest --jq '.tag_name' 2>/dev/null || true)
-            if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
-              TAG=$(gh api 'repos/Beingpax/VoiceInk/releases?per_page=1' --jq '.[0].tag_name')
-            fi
-          fi
+          TAG=$(gh api repos/Beingpax/VoiceInk/releases/latest --jq '.tag_name')
           VERSION="${TAG#v}"
-          echo "Detected upstream tag=$TAG version=$VERSION"
-          test -n "$VERSION" && [ "$VERSION" != "null" ]
+          if [ -z "$VERSION" ]; then
+            echo "Failed to resolve upstream version"
+            exit 1
+          fi
+
           CURRENT=""
           if [ -f Casks/voiceink-local.rb ]; then
-            CURRENT=$(sed -n 's/^[[:space:]]*version "\(.*\)"/\1/p' Casks/voiceink-local.rb | head -1)
+            CURRENT=$(sed -nE 's/^[[:space:]]*version "([^"]+)"/\1/p' Casks/voiceink-local.rb | head -n 1)
           fi
-          echo "Current cask version=$CURRENT"
+
+          echo "Upstream: $TAG ($VERSION), Current: ${CURRENT:-none}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if [ -n "$CURRENT" ] && [ "$VERSION" = "$CURRENT" ] && [ "$FORCE" != "true" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Already at version $VERSION, skipping."
+
+          if [ "${{ inputs.force }}" = "true" ] || [ -z "$CURRENT" ] || [ "$CURRENT" != "$VERSION" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "Will build upstream $TAG (version $VERSION)."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
           fi
 
   build:
     needs: check
-    if: needs.check.outputs.skip != 'true'
+    if: needs.check.outputs.should_build == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout tap repo
@@ -78,78 +67,121 @@ jobs:
         env:
           GIT_DEFAULT_HASH: sha256
 
-      - name: Cache VoiceInk dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/VoiceInk-Dependencies
-          key: voiceink-deps-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Ensure Metal Toolchain is installed
-        run: |
-          if ! xcrun metal -v >/dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
-
-      - name: Clone upstream and build (make local)
+      - name: Clone upstream VoiceInk
         run: |
           git clone --depth 1 --branch "${{ needs.check.outputs.tag }}" https://github.com/Beingpax/VoiceInk.git upstream
-          cd upstream
-          make local || true
-          test -d "$HOME/Downloads/VoiceInk.app"
 
-      - name: Package zip and compute SHA256
+      - name: Patch Makefile for Metal 4.0 (macOS 26 target)
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+
+          p = Path("upstream/Makefile")
+          text = p.read_text(encoding="utf-8")
+          target = "-configuration Release"
+          replacement = "-configuration Release MACOSX_DEPLOYMENT_TARGET=26.0 MTL_LANGUAGE_REVISION=Metal40"
+          assert target in text, "Expected '-configuration Release' in upstream/Makefile"
+          p.write_text(text.replace(target, replacement), encoding="utf-8")
+          EOF
+          grep -n "MACOSX_DEPLOYMENT_TARGET" upstream/Makefile
+
+      - name: Restore whisper.xcframework cache
+        id: cache-whisper
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/VoiceInk-Dependencies
+          key: voiceink-whisper-${{ runner.os }}-v1
+
+      - name: Restore SwiftPM packages cache
+        id: cache-spm
+        uses: actions/cache/restore@v5
+        with:
+          path: upstream/.local-build/SourcePackages
+          key: voiceink-spm-${{ runner.os }}-${{ hashFiles('upstream/**/Package.resolved') }}
+          restore-keys: |
+            voiceink-spm-${{ runner.os }}-
+
+      - name: Install Metal Toolchain
+        run: |
+          xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build VoiceInk local
+        working-directory: upstream
+        run: |
+          make local
+
+      - name: Save whisper.xcframework cache
+        if: always() && steps.cache-whisper.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ~/VoiceInk-Dependencies
+          key: voiceink-whisper-${{ runner.os }}-v1
+
+      - name: Save SwiftPM packages cache
+        if: always() && steps.cache-spm.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: upstream/.local-build/SourcePackages
+          key: voiceink-spm-${{ runner.os }}-${{ hashFiles('upstream/**/Package.resolved') }}
+
+      - name: Package VoiceInk.zip
         id: pkg
         run: |
           VERSION="${{ needs.check.outputs.version }}"
-          ZIP_NAME="VoiceInk-${VERSION}.zip"
-          ditto -c -k --sequesterRsrc --keepParent "$HOME/Downloads/VoiceInk.app" "$ZIP_NAME"
-          SHA=$(shasum -a 256 "$ZIP_NAME" | awk '{print $1}')
-          echo "zip=$ZIP_NAME" >> "$GITHUB_OUTPUT"
-          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          ZIP="VoiceInk-${VERSION}.zip"
+          APP_PATH="$HOME/Downloads/VoiceInk.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "VoiceInk.app not found at $APP_PATH"
+            exit 1
+          fi
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP"
+          SHA256=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${{ needs.check.outputs.version }}"
           TAG="${{ needs.check.outputs.tag }}"
-          ZIP_NAME="${{ steps.pkg.outputs.zip }}"
-          if gh release view "v${VERSION}" >/dev/null 2>&1; then
-            gh release upload "v${VERSION}" "$ZIP_NAME" --clobber
+          ZIP="${{ steps.pkg.outputs.zip }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" --clobber
           else
-            gh release create "v${VERSION}" "$ZIP_NAME" \
-              --title "VoiceInk ${VERSION}" \
-              --notes "Built from Beingpax/VoiceInk@${TAG} via make local (ad-hoc signed)."
+            gh release create "$TAG" "$ZIP" \
+              --title "VoiceInk $TAG (Local Build)" \
+              --notes "Automated local build from Beingpax/VoiceInk $TAG."
           fi
 
-      - name: Update Homebrew Cask
+      - name: Update Cask and Push
         run: |
           VERSION="${{ needs.check.outputs.version }}"
-          SHA="${{ steps.pkg.outputs.sha256 }}"
+          SHA256="${{ steps.pkg.outputs.sha256 }}"
           mkdir -p Casks
-          cat > Casks/voiceink-local.rb <<EOF
+          cat <<EOF > Casks/voiceink-local.rb
           cask "voiceink-local" do
             version "${VERSION}"
-            sha256 "${SHA}"
+            sha256 "${SHA256}"
 
-            url "https://github.com/${{ github.repository }}/releases/download/v#{version}/VoiceInk-#{version}.zip"
+            url "https://github.com/meyura/homebrew-voiceink/releases/download/v#{version}/VoiceInk-#{version}.zip"
             name "VoiceInk (Local Build)"
-            desc "Open-source macOS voice-to-text dictation app (ad-hoc local build)"
+            desc "Voice-to-text transcription app for macOS (local build)"
             homepage "https://github.com/Beingpax/VoiceInk"
-
-            depends_on macos: ">= :sonoma"
-            depends_on arch: :arm64
 
             app "VoiceInk.app"
 
             postflight do
-              system_command "/usr/bin/xattr",
-                             args: ["-cr", "#{appdir}/VoiceInk.app"]
+              system_command "/usr/bin/xattr", args: ["-cr", "#{appdir}/VoiceInk.app"]
             end
           end
           EOF
+
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/voiceink-local.rb
-          git diff --cached --quiet || git commit -m "chore: update voiceink-local to ${VERSION}"
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update voiceink-local to ${VERSION}"
+            git push
+          fi
