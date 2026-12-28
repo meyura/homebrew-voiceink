@@ -84,6 +84,12 @@ jobs:
           path: ~/VoiceInk-Dependencies
           key: voiceink-deps-${{ runner.os }}-${{ runner.arch }}
 
+      - name: Ensure Metal Toolchain is installed
+        run: |
+          if ! xcrun metal -v >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
       - name: Clone upstream and build (make local)
         run: |
           git clone --depth 1 --branch "${{ needs.check.outputs.tag }}" https://github.com/Beingpax/VoiceInk.git upstream
