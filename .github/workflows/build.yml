@@ -2,7 +2,7 @@ name: Build VoiceInk Local Cask
 
 on:
   schedule:
-    - cron: "0 4 * * *"
+    - cron: "23 19 * * *"
   workflow_dispatch:
     inputs:
       tag:
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout tap repo
         uses: actions/checkout@v4
