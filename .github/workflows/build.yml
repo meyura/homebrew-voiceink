@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: 'Force rebuild even if version matches'
+        description: 'Force rebuild even if version matches (also refreshes Whisper cache)'
         type: boolean
         default: false
 
@@ -24,6 +24,7 @@ jobs:
       should_build: ${{ steps.ver.outputs.should_build }}
       tag: ${{ steps.ver.outputs.tag }}
       version: ${{ steps.ver.outputs.version }}
+      month: ${{ steps.ver.outputs.month }}
     steps:
       - name: Checkout tap repo
         uses: actions/checkout@v6
@@ -37,6 +38,7 @@ jobs:
         run: |
           TAG=$(gh api repos/Beingpax/VoiceInk/releases/latest --jq '.tag_name')
           VERSION="${TAG#v}"
+          MONTH=$(date -u +%Y-%m)
           if [ -z "$VERSION" ]; then
             echo "Failed to resolve upstream version"
             exit 1
@@ -50,11 +52,23 @@ jobs:
           echo "Upstream: $TAG ($VERSION), Current: ${CURRENT:-none}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "month=$MONTH" >> "$GITHUB_OUTPUT"
 
           if [ "${{ inputs.force }}" = "true" ] || [ -z "$CURRENT" ] || [ "$CURRENT" != "$VERSION" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_build=false" >> "$GITHUB_OUTPUT"
+
+            LAST_COMMIT=$(git log -1 --format=%ct)
+            NOW=$(date +%s)
+            DAYS=$(( (NOW - LAST_COMMIT) / 86400 ))
+            echo "Days since last commit: ${DAYS}"
+            if [ "$DAYS" -ge 50 ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git commit --allow-empty -m "chore: keep workflow active"
+              git push
+            fi
           fi
 
   build:
@@ -85,12 +99,42 @@ jobs:
           EOF
           grep -n "MACOSX_DEPLOYMENT_TARGET" upstream/Makefile
 
+      - name: Import signing certificate
+        id: cert
+        env:
+          SIGNING_CERT_P12_BASE64: ${{ secrets.SIGNING_CERT_P12_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          SIGNING_CERT_NAME: ${{ secrets.SIGNING_CERT_NAME }}
+        run: |
+          if [ -z "$SIGNING_CERT_P12_BASE64" ] || [ -z "$SIGNING_CERT_NAME" ]; then
+            echo "Signing secrets not configured; falling back to ad-hoc signing."
+            echo "identity=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/voiceink-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+
+          printf '%s' "$SIGNING_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          echo "identity=$SIGNING_CERT_NAME" >> "$GITHUB_OUTPUT"
+
       - name: Restore whisper.xcframework cache
+        if: inputs.force != true
         id: cache-whisper
         uses: actions/cache/restore@v5
         with:
           path: ~/VoiceInk-Dependencies
-          key: voiceink-whisper-${{ runner.os }}-v1
+          key: voiceink-whisper-${{ runner.os }}-${{ needs.check.outputs.month }}
 
       - name: Restore SwiftPM packages cache
         id: cache-spm
@@ -108,7 +152,20 @@ jobs:
       - name: Build VoiceInk local
         working-directory: upstream
         run: |
-          make local
+          make local LOCAL_CODESIGN_IDENTITY="${{ steps.cert.outputs.identity }}"
+
+      - name: Verify code signature
+        run: |
+          codesign -dv --verbose=2 "$HOME/Downloads/VoiceInk.app" 2>&1 || true
+          codesign -d -r- "$HOME/Downloads/VoiceInk.app" 2>&1 || true
+
+      - name: Clean up signing keychain
+        if: always()
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/voiceink-signing.keychain-db"
+          if [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
 
       - name: Save whisper.xcframework cache
         if: always() && steps.cache-whisper.outputs.cache-hit != 'true'
@@ -116,7 +173,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: ~/VoiceInk-Dependencies
-          key: voiceink-whisper-${{ runner.os }}-v1
+          key: voiceink-whisper-${{ runner.os }}-${{ needs.check.outputs.month }}
 
       - name: Save SwiftPM packages cache
         if: always() && steps.cache-spm.outputs.cache-hit != 'true'
@@ -157,7 +214,9 @@ jobs:
 
       - name: Update Cask and Push
         run: |
+          TAG="${{ needs.check.outputs.tag }}"
           VERSION="${{ needs.check.outputs.version }}"
+          TAG_PREFIX="${TAG%"$VERSION"}"
           SHA256="${{ steps.pkg.outputs.sha256 }}"
           mkdir -p Casks
           cat <<EOF > Casks/voiceink-local.rb
@@ -165,7 +224,7 @@ jobs:
             version "${VERSION}"
             sha256 "${SHA256}"
 
-            url "https://github.com/meyura/homebrew-voiceink/releases/download/v#{version}/VoiceInk-#{version}.zip"
+            url "https://github.com/meyura/homebrew-voiceink/releases/download/${TAG_PREFIX}#{version}/VoiceInk-#{version}.zip"
             name "VoiceInk (Local Build)"
             desc "Voice-to-text transcription app for macOS (local build)"
             homepage "https://github.com/Beingpax/VoiceInk"
