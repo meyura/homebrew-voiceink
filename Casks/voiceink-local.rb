@@ -1,6 +1,6 @@
 cask "voiceink-local" do
   version "2.31"
-  sha256 "81c3d9609a20f362dabf7d308cd46d90d04d8d64ac93718e95376c58ae836f2c"
+  sha256 "7b29ca6fac537b7354e44f88bd936d23c8193b8e32dd67b02d67a7e0df0fdb87"
 
   url "https://github.com/meyura/homebrew-voiceink/releases/download/v#{version}/VoiceInk-#{version}.zip"
   name "VoiceInk (Local Build)"
